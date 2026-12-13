@@ -526,9 +526,7 @@ static void cross_check(const Plugin& pl) {
     ok("the tiled LoRA rows outrank the scalar rows they shadow (at every M)",
        p_lsc > 0 && p_lec > 0 && p_lsw > p_lsc && p_lsq > p_lsc && p_let > p_lec);
 
-    /* r2d_cfg_ar's fence rule (r2d_rows.cpp, kArFenceFromElems = 131072): a four-rank message
-     * of at least that many elements takes drain 1, a smaller one or any other width keeps the
-     * default drain 3. The world comes from the `world_size` parameter, else RadArgs. */
+    /* Check the fence threshold in elements for both sources of world_size. */
     void (*cfg_ar)(const RadArgs*, R2dArCfg*) = nullptr;
     if (sym(pl.h, "r2d_cfg_ar", &cfg_ar)) {
         auto drain = [&](int64_t numel, int world, bool param) {
@@ -554,13 +552,17 @@ static void cross_check(const Plugin& pl) {
             cfg_ar(&a, &c);
             return c.drain;
         };
-        ok("r2d_cfg_ar: four-rank messages from 131072 elements take the full fence (drain 1)",
-           drain(131072, 4, true) == 1 && drain(1 << 22, 4, true) == 1 &&
-           drain(131072, 4, false) == 1);
-        ok("r2d_cfg_ar: smaller four-rank messages and other widths keep the store wait (drain 3)",
-           drain(131071, 4, true) == 3 && drain(5376, 4, true) == 3 &&
-           drain(1 << 22, 2, true) == 3 && drain(1 << 22, 2, false) == 3 &&
-           drain(1 << 22, 8, true) == 3 && drain(1 << 22, 3, true) == 3);
+        for (int world : {4, 8}) {
+            for (bool param : {false, true}) {
+                ok(fmt("r2d_cfg_ar: world=%d via %s switches to drain 1 at 131072 elements",
+                       world, param ? "parameter" : "RadArgs").c_str(),
+                   drain(131071, world, param) == 3 && drain(131072, world, param) == 1 &&
+                   drain(1 << 22, world, param) == 1);
+            }
+        }
+        ok("r2d_cfg_ar: small messages and other widths keep the store wait (drain 3)",
+           drain(5376, 4, true) == 3 && drain(1 << 22, 2, true) == 3 &&
+           drain(1 << 22, 2, false) == 3 && drain(1 << 22, 3, true) == 3);
     }
     /* The OCP-MXFP4 rows by row count: the bands overlap, and the priority picks. */
     {
@@ -34057,7 +34059,8 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
             else runs = {
                 { "bf16", { 4194304, 128, 8192, 8256, 4196352, 20971520, 46137344, 4194304 }, 2 },
                 /* Repeated slot reuse straddling kArFenceFromElems = 131072 with salted rounds. */
-                { "bf16", { 131008, 131072, 131136, 131008, 131072, 131136,
+                { "bf16", { 8192, 8256, 131008, 131072, 131136, 10485760,
+                            131008, 131072, 131136, 8256, 8192,
                             131008, 131072, 131136 }, -1, {}, -1, true },
                 { "fp32", { 8192, 8256, 1048576 }, 0 },
             };
@@ -34893,13 +34896,19 @@ static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const ch
      * the 128 KiB floor; 131040/131072/131104 alternate across kArFenceFromElems = 131072 across
      * three slot-reuse rounds (distinct inputs per round); then 2048 x 2049 / 2050 rows and the
      * ceiling (655360 groups). */
-    const std::vector<int64_t> sizes = {
+    std::vector<int64_t> sizes = {
         4194304, 32768, 65504, 65536, 65544,
         131040, 131072, 131104,
         131040, 131072, 131104,
         131040, 131072, 131104,
         4196352, 4198400, 20971520, 4194304
     };
+    if (world == 8) {
+        // Reuse the same slots across exact fallback, compression and a 4096 x 2560 prefill.
+        sizes.push_back(10485760);
+        for (int round = 0; round < 4; ++round)
+            sizes.insert(sizes.end(), {65528, 65536, 65544, 65568, 131040, 131072, 131104});
+    }
     /* The wire's tile: at three any whole group of 32 goes lossy (the 3-rank entry only asks
      * numel % 32 == 0); at four the shard must be whole groups too, so the fallback rule is
      * numel % (32 * 4) == 0 (r2d_rad_ar_twoshot_4rank_ti8). */
@@ -36922,6 +36931,8 @@ static void lora_perf(const Plugin& pl, int64_t M, int64_t K, int64_t N, int64_t
                     r->name, us, ex_bytes / (us * 1e3), (long long)diff);
     }
 }
+
+#include "r2d_selftest_tp8_attn.h"
 
 static void device_phase(const Plugin& pl) {
     int n = 0;
@@ -41444,6 +41455,18 @@ int main(int argc, char** argv) {
         skip("fp8 decode GEMM timing", "built without HIP");
 #endif
         return 0;
+    }
+
+    if (!phys8 && g_case && !std::strcmp(g_case, "tp8_attn")) {
+#ifdef RAD_HAVE_HIP
+        if (!load(&pl, path)) return 1;
+        const int cases = tp8_attn_case(pl);
+        if (!cases || g_fail || g_skip) return 1;
+        std::printf("TP8_ATTN PASS cases=%d\n", cases);
+        return 0;
+#else
+        return 1;
+#endif
     }
 
     /* The real-checkpoint check runs alone, against one given tensor. */
